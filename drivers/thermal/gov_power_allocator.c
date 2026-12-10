@@ -8,6 +8,8 @@
 
 #define pr_fmt(fmt) "Power allocator: " fmt
 
+#include <linux/moduleparam.h>
+#include <linux/ratelimit.h>
 #include <linux/rculist.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
@@ -18,6 +20,16 @@
 #include "thermal_core.h"
 
 #define INVALID_TRIP -1
+
+/*
+ * Debug aid for kernels without tracefs: when set, log at most once a
+ * second what each power actor asked for, its maximum, what it was granted
+ * and the cooling state that maps to. Off by default.
+ * echo 1 > /sys/module/thermal_sys/parameters/power_allocator_debug
+ */
+static bool pa_debug;
+module_param_named(power_allocator_debug, pa_debug, bool, 0644);
+MODULE_PARM_DESC(power_allocator_debug, "Log requested and granted power per actor, ratelimited");
 
 #define FRAC_BITS 10
 #define int_to_frac(x) ((x) << FRAC_BITS)
@@ -332,6 +344,8 @@ static int allocate_power(struct thermal_zone_device *tz,
 	u32 total_req_power, max_allocatable_power, total_weighted_req_power;
 	u32 total_granted_power, power_range;
 	int i, num_actors, total_weight, ret = 0;
+	static DEFINE_RATELIMIT_STATE(pa_debug_rs, HZ, 1);
+	bool dbg;
 	int trip_max_desired_temperature = params->trip_max_desired_temperature;
 
 	mutex_lock(&tz->lock);
@@ -414,6 +428,12 @@ static int allocate_power(struct thermal_zone_device *tz,
 		       total_weighted_req_power, power_range, granted_power,
 		       extra_actor_power);
 
+	dbg = READ_ONCE(pa_debug) && __ratelimit(&pa_debug_rs);
+	if (dbg)
+		pr_info("%s: temp=%d control=%d range=%u max_alloc=%u req=%u\n",
+			tz->type, tz->temperature, control_temp, power_range,
+			max_allocatable_power, total_req_power);
+
 	total_granted_power = 0;
 	i = 0;
 	list_for_each_entry(instance, &tz->thermal_instances, tz_node) {
@@ -426,6 +446,11 @@ static int allocate_power(struct thermal_zone_device *tz,
 		power_actor_set_power(instance->cdev, instance,
 				      granted_power[i]);
 		total_granted_power += granted_power[i];
+		if (dbg)
+			pr_info("%s: %s req=%u max=%u granted=%u target=%lu\n",
+				tz->type, instance->cdev->type, req_power[i],
+				max_power[i], granted_power[i],
+				instance->target);
 
 		i++;
 	}
