@@ -41,6 +41,23 @@
  */
 #define RESET_INTERVAL_MS ((s64)1000)
 
+/*
+ * The DDK assumes every 5.10 kernel has the Energy Model based
+ * devfreq_cooling from mainline 5.11 (backported into Android GKI 5.10),
+ * whose struct devfreq_cooling_power no longer has get_static_power and
+ * get_dynamic_power. This CIP/Rockchip 5.10 tree still has the older
+ * devfreq_cooling, which builds its per-OPP power table from exactly those
+ * two callbacks, also when get_real_power is set. Without them every table
+ * entry is 0 mW, state2power() reports a maximum of 0 mW and power2state()
+ * matches state 0 for any granted power, so the power allocator could never
+ * throttle the GPU and all thermal throttling landed on the CPU.
+ * Keep the callbacks for kernels older than 5.11, as the 4.19 kernel and
+ * the g2p0 driver do. A kernel with the newer devfreq_cooling fails to build
+ * here instead of silently losing the GPU as a power actor.
+ */
+#define KBASE_IPA_LEGACY_DEVFREQ_COOLING \
+	(KERNEL_VERSION(5, 11, 0) > LINUX_VERSION_CODE)
+
 int kbase_ipa_model_recalculate(struct kbase_ipa_model *model)
 {
 	int err = 0;
@@ -477,7 +494,7 @@ static u32 get_static_power_locked(struct kbase_device *kbdev,
 	return power;
 }
 
-#if KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE
+#if KBASE_IPA_LEGACY_DEVFREQ_COOLING
 #if defined(CONFIG_MALI_PWRSOFT_765) ||                                        \
 	KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE
 static unsigned long kbase_get_static_power(struct devfreq *df,
@@ -512,7 +529,7 @@ static unsigned long kbase_get_static_power(unsigned long voltage)
 
 	return power;
 }
-#endif /* KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE */
+#endif /* KBASE_IPA_LEGACY_DEVFREQ_COOLING */
 
 /**
  * opp_translate_freq_voltage() - Translate nominal OPP frequency from
@@ -551,7 +568,7 @@ static void opp_translate_freq_voltage(struct kbase_device *kbdev,
 	}
 }
 
-#if KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE
+#if KBASE_IPA_LEGACY_DEVFREQ_COOLING
 #if defined(CONFIG_MALI_PWRSOFT_765) ||                                        \
 	KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE
 static unsigned long kbase_get_dynamic_power(struct devfreq *df,
@@ -615,7 +632,7 @@ static unsigned long kbase_get_dynamic_power(unsigned long freq,
 
 	return power;
 }
-#endif /* KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE */
+#endif /* KBASE_IPA_LEGACY_DEVFREQ_COOLING */
 
 int kbase_get_real_power_locked(struct kbase_device *kbdev, u32 *power,
 				unsigned long freq,
@@ -716,10 +733,10 @@ int kbase_get_real_power(struct devfreq *df, u32 *power,
 KBASE_EXPORT_TEST_API(kbase_get_real_power);
 
 struct devfreq_cooling_power kbase_ipa_power_model_ops = {
-#if KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE
+#if KBASE_IPA_LEGACY_DEVFREQ_COOLING
 	.get_static_power = &kbase_get_static_power,
 	.get_dynamic_power = &kbase_get_dynamic_power,
-#endif /* KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE */
+#endif /* KBASE_IPA_LEGACY_DEVFREQ_COOLING */
 #if defined(CONFIG_MALI_PWRSOFT_765) ||                                        \
 	KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE
 	.get_real_power = &kbase_get_real_power,
