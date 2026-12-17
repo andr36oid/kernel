@@ -217,7 +217,7 @@
 				hfront-porch = <46>;
 				hsync-len = <2>;
 				hback-porch = <44>;
-				vfront-porch = <165>;	/* was 16: 77.4 Hz; 59.94 Hz like Panel 4, same pixel clock */
+				vfront-porch = <16>;	/* 77.4 Hz, the stock timing: 60 Hz (165) was never tested here and garbled Panel 3 */
 				vsync-len = <2>;
 				vback-porch = <14>;
 				hsync-active = <0>;
