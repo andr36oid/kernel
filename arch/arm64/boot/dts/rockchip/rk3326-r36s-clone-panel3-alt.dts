@@ -215,3 +215,8 @@
 /* V2 panel state/link contract checked against every packed loader alias. */
 &{/dsi@ff450000/panel@0} {
 };
+
+/* 77.4 Hz, the stock timing: garbled at the 60 Hz (165) of Panel 4 */
+&timing0 {
+	vfront-porch = <16>;
+};
