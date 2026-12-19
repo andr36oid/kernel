@@ -336,7 +336,7 @@ static struct rk817_reg_val_typ playback_power_up_list[] = {
 	{RK817_CODEC_DI2S_RXCR1, 0x00},
 	{RK817_CODEC_DI2S_RXCMD_TSD, 0x20},
 	{RK817_CODEC_DTOP_VUCTIME, 0xf4},
-	{RK817_CODEC_DDAC_MUTE_MIXCTL, 0x00},
+	{RK817_CODEC_DDAC_MUTE_MIXCTL, DACMT_ENABLE},
 
 	{RK817_CODEC_DDAC_VOLL, 0x0a},
 	{RK817_CODEC_DDAC_VOLR, 0x0a},
@@ -722,15 +722,11 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
-						0x18);
-			/* CLASS D enable */
+						0x18 | DACMT_ENABLE);
+			/* Class-D stays off until a PCM stream starts */
 			snd_soc_component_write(component,
 						RK817_CODEC_ACLASSD_CFG1,
-						0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG2,
-						0xf7);
+						0x69);
 		} else if (!rk817_ext_amp(rk817)) {
 			/* power on dac ibias/l/r */
 			snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
@@ -739,15 +735,11 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
-						CLASSD_MIXCTL);
-			/* CLASS D enable */
+						CLASSD_MIXCTL | DACMT_ENABLE);
+			/* Class-D stays off until a PCM stream starts */
 			snd_soc_component_write(component,
 						RK817_CODEC_ACLASSD_CFG1,
-						0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG2,
-						0xf7);
+						0x69);
 		} else {
 			/* HP_CP_EN , CP 2.3V */
 			snd_soc_component_write(component, RK817_CODEC_AHP_CP,
@@ -761,7 +753,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 						PWD_DACL_ON | PWD_DACR_ON);
 			snd_soc_component_update_bits(component,
 						      RK817_CODEC_DDAC_MUTE_MIXCTL,
-						      DACMT_ENABLE, DACMT_DISABLE);
+						      DACMT_ENABLE, DACMT_ENABLE);
 		}
 		snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL,
 					rk817->hw_master_mode ?
@@ -794,7 +786,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 					PWD_DACL_ON | PWD_DACR_ON);
 		snd_soc_component_update_bits(component,
 					      RK817_CODEC_DDAC_MUTE_MIXCTL,
-					      DACMT_ENABLE, DACMT_DISABLE);
+					      DACMT_ENABLE, DACMT_ENABLE);
 
 		snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL,
 					rk817->hw_master_mode ?
@@ -824,15 +816,11 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
-						CLASSD_MIXCTL);
-			/* CLASS D enable */
+						CLASSD_MIXCTL | DACMT_ENABLE);
+			/* Class-D stays off until a PCM stream starts */
 			snd_soc_component_write(component,
 						RK817_CODEC_ACLASSD_CFG1,
-						0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG2,
-						0xf7);
+						0x69);
 		}
 
 		snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL,
@@ -1147,12 +1135,21 @@ static int rk817_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 	if (mute) {
 		rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 0);
 		rk817_codec_ctl_gpio(rk817, CODEC_SET_HP, 0);
+		if (!rk817_ext_amp(rk817))
+			snd_soc_component_write(component,
+						RK817_CODEC_ACLASSD_CFG1, 0x69);
 	} else {
 		switch (rk817->playback_path) {
 		case SPK_PATH:
 		case RING_SPK:
 			rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 1);
 			rk817_codec_ctl_gpio(rk817, CODEC_SET_HP, 0);
+			if (!rk817_ext_amp(rk817)) {
+				snd_soc_component_write(component,
+							RK817_CODEC_ACLASSD_CFG1, 0xa5);
+				snd_soc_component_write(component,
+							RK817_CODEC_ACLASSD_CFG2, 0xf7);
+			}
 			break;
 		case HP_PATH:
 		case HP_NO_MIC:
@@ -1165,6 +1162,12 @@ static int rk817_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 		case RING_SPK_HP:
 			rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 1);
 			rk817_codec_ctl_gpio(rk817, CODEC_SET_HP, 1);
+			if (!rk817_ext_amp(rk817)) {
+				snd_soc_component_write(component,
+							RK817_CODEC_ACLASSD_CFG1, 0xa5);
+				snd_soc_component_write(component,
+							RK817_CODEC_ACLASSD_CFG2, 0xf7);
+			}
 			break;
 		default:
 			break;
@@ -1283,11 +1286,9 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 				      PWD_DACBIAS_ON | PWD_DACD_ON |
 				      PWD_DACL_ON | PWD_DACR_ON);
 			/* CLASS D mode */
-			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
-			/* CLASS D enable */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG2, 0xf7);
+			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL | DACMT_ENABLE);
+			/* Class-D stays off until a PCM stream starts */
+			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0x69);
 		} else {
 			/* HP_CP_EN , CP 2.3V */
 			snd_soc_component_write(component, RK817_CODEC_AHP_CP, 0x11);
@@ -1298,7 +1299,7 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 					  PWD_DACBIAS_ON | PWD_DACD_DOWN |
 					  PWD_DACL_ON | PWD_DACR_ON);
 			snd_soc_component_update_bits(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
-						DACMT_ENABLE, DACMT_DISABLE);
+						DACMT_ENABLE, DACMT_ENABLE);
 		}
 		break;
 	case HP_PATH:
@@ -1314,7 +1315,7 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 			      PWD_DACBIAS_ON | PWD_DACD_DOWN |
 			      PWD_DACL_ON | PWD_DACR_ON);
 		snd_soc_component_update_bits(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
-				    DACMT_ENABLE, DACMT_DISABLE);
+				    DACMT_ENABLE, DACMT_ENABLE);
 		break;
 	case SPK_HP:
 	case RING_SPK_HP:
@@ -1330,11 +1331,9 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 
 		if (!rk817_ext_amp(rk817)) {
 			/* CLASS D mode */
-			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
-			/* CLASS D enable */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG2, 0xf7);
+			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL | DACMT_ENABLE);
+			/* Class-D stays off until a PCM stream starts */
+			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0x69);
 		}
 		break;
 	default:
@@ -1406,6 +1405,8 @@ static int rk817_probe(struct snd_soc_component *component)
 
 	dev_info(component->dev, "using the legacy codec power sequence\n");
 	rk817_reset(component);
+	/* Leave the DAC and speaker amplifier muted until playback starts. */
+	rk817_codec_power_down(component, RK817_CODEC_ALL);
 	snd_soc_add_component_controls(component, rk817_snd_path_controls,
 				       ARRAY_SIZE(rk817_snd_path_controls));
 	return 0;
