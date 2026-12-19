@@ -85,7 +85,8 @@
 		design_capacity = <3188>;
 		design_qmax = <3506>;
 		bat_res = <113>;
-		power_off_thresd = <3500>;
+		/* 3300 as in this board's stock and ArkOS kernel DTBs, see rk3326-r36s-clone-soysauce.dtsi */
+		power_off_thresd = <3300>;
 		zero_algorithm_vol = <3700>;
 	};
 };

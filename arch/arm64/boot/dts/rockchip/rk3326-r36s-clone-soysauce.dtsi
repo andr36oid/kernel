@@ -107,7 +107,15 @@
 		design_capacity = <3156>;
 		design_qmax = <3471>;
 		bat_res = <132>;
-		power_off_thresd = <3500>;
+		/*
+		 * 3300 as in this board's own kernel DTBs (stock, ArkOS and
+		 * dArkOSen of the Y3506 V03 all have 3300). 3500 came from the
+		 * U-Boot DTB. The zero algorithm counts
+		 * power_off_thresd + I * (bat_res + 50 mOhm) as empty, so with
+		 * 3500 a 1 A game load called an OCV of 3.68 V (about 54 %)
+		 * empty and the level fell fast in games and the subsystem.
+		 */
+		power_off_thresd = <3300>;
 		zero_algorithm_vol = <3700>;
 	};
 
