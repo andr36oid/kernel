@@ -206,7 +206,18 @@ static inline void __check_heap_object(const void *ptr, unsigned long n,
 #if defined(ARCH_DMA_MINALIGN) && ARCH_DMA_MINALIGN > 8 && !IS_ENABLED(CONFIG_ROCKCHIP_KMALLOC_NO_USE_ARCH_DMA_MINALIGN)
 #define ARCH_KMALLOC_MINALIGN ARCH_DMA_MINALIGN
 #define KMALLOC_MIN_SIZE ARCH_DMA_MINALIGN
+#ifdef ARCH_KMALLOC_BOOT_MIN
+/*
+ * Requests up to KMALLOC_BOOT_MIN have their own index in kmalloc_caches[].
+ * Whether blocks of that size or of KMALLOC_MIN_SIZE are behind it is decided
+ * at boot, so the same modules work either way. ARCH_KMALLOC_MINALIGN stays the
+ * alignment of everything larger, so no structure changes.
+ */
+#define KMALLOC_BOOT_MIN ARCH_KMALLOC_BOOT_MIN
+#define KMALLOC_SHIFT_LOW ilog2(KMALLOC_BOOT_MIN)
+#else
 #define KMALLOC_SHIFT_LOW ilog2(ARCH_DMA_MINALIGN)
+#endif
 #else
 #define ARCH_KMALLOC_MINALIGN __alignof__(unsigned long long)
 #endif
@@ -234,10 +245,14 @@ static inline unsigned int arch_slab_minalign(void)
 
 /*
  * kmalloc and friends return ARCH_KMALLOC_MINALIGN aligned
- * pointers. kmem_cache_alloc and friends return ARCH_SLAB_MINALIGN
- * aligned pointers.
+ * pointers (KMALLOC_BOOT_MIN for sizes up to that, if it is defined).
+ * kmem_cache_alloc and friends return ARCH_SLAB_MINALIGN aligned pointers.
  */
+#ifdef KMALLOC_BOOT_MIN
+#define __assume_kmalloc_alignment __assume_aligned(KMALLOC_BOOT_MIN)
+#else
 #define __assume_kmalloc_alignment __assume_aligned(ARCH_KMALLOC_MINALIGN)
+#endif
 #define __assume_slab_alignment __assume_aligned(ARCH_SLAB_MINALIGN)
 #define __assume_page_alignment __assume_aligned(PAGE_SIZE)
 
@@ -302,6 +317,10 @@ static inline unsigned int arch_slab_minalign(void)
 #define KMALLOC_MIN_SIZE (1 << KMALLOC_SHIFT_LOW)
 #endif
 
+#ifndef KMALLOC_BOOT_MIN
+#define KMALLOC_BOOT_MIN KMALLOC_MIN_SIZE
+#endif
+
 /*
  * This restriction comes from byte sized index implementation.
  * Page size is normally 2^12 bytes and, in this case, if we want to use
@@ -363,8 +382,10 @@ static __always_inline unsigned int kmalloc_index(size_t size)
 	if (!size)
 		return 0;
 
-	if (size <= KMALLOC_MIN_SIZE)
+	if (size <= KMALLOC_BOOT_MIN)
 		return KMALLOC_SHIFT_LOW;
+	if (size <= KMALLOC_MIN_SIZE)
+		return ilog2(KMALLOC_MIN_SIZE);
 
 	if (KMALLOC_MIN_SIZE <= 32 && size > 64 && size <= 96)
 		return 1;

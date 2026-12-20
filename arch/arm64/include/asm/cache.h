@@ -50,6 +50,14 @@
  */
 #define ARCH_DMA_MINALIGN	(128)
 
+/*
+ * andr36oid: kmalloc() may serve requests up to this size from blocks of this
+ * size instead of ARCH_DMA_MINALIGN. Decided at boot (andr36oid.kmalloc_min=),
+ * and only if the CPU's cache lines aren't longer, so that a small DMA buffer
+ * still has its cache line to itself.
+ */
+#define ARCH_KMALLOC_BOOT_MIN	(64)
+
 #ifndef __ASSEMBLY__
 
 #include <linux/bitops.h>

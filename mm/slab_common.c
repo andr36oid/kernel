@@ -552,6 +552,39 @@ bool slab_is_available(void)
 }
 
 #ifndef CONFIG_SLOB
+/*
+ * andr36oid.kmalloc_min=64|128: the smallest kmalloc block. With 64, requests up
+ * to 64 bytes don't take 128 bytes each. Larger ones are the same either way.
+ */
+static unsigned int kmalloc_boot_min __ro_after_init = KMALLOC_BOOT_MIN;
+
+static int __init setup_kmalloc_boot_min(char *str)
+{
+	unsigned int val;
+
+	if (!str || kstrtouint(str, 0, &val) ||
+	    (val != KMALLOC_BOOT_MIN && val != KMALLOC_MIN_SIZE)) {
+		pr_warn("andr36oid.kmalloc_min: only %u or %u, ignored\n",
+			(unsigned int)KMALLOC_BOOT_MIN, (unsigned int)KMALLOC_MIN_SIZE);
+		return 0;
+	}
+	kmalloc_boot_min = val;
+	return 0;
+}
+early_param("andr36oid.kmalloc_min", setup_kmalloc_boot_min);
+
+/* /sys/module/slab_common/parameters/kmalloc_min: what it is now, read only */
+static int kmalloc_min_no_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops kmalloc_min_ops = {
+	.set = kmalloc_min_no_set,
+	.get = param_get_uint,
+};
+module_param_cb(kmalloc_min, &kmalloc_min_ops, &kmalloc_boot_min, 0444);
+
 /* Create a cache during boot when no slab services are available yet */
 void __init create_boot_cache(struct kmem_cache *s, const char *name,
 		unsigned int size, slab_flags_t flags,
@@ -569,6 +602,9 @@ void __init create_boot_cache(struct kmem_cache *s, const char *name,
 	 */
 	if (is_power_of_2(size))
 		align = max(align, size);
+	/* the small kmalloc blocks; the other boot caches have no usersize */
+	if (usersize && size < KMALLOC_MIN_SIZE)
+		align = size;
 	s->align = calculate_alignment(flags, align, size);
 
 	s->useroffset = useroffset;
@@ -744,7 +780,8 @@ void __init setup_kmalloc_cache_index_table(void)
 
 		if (elem >= ARRAY_SIZE(size_index))
 			break;
-		size_index[elem] = KMALLOC_SHIFT_LOW;
+		size_index[elem] = i <= KMALLOC_BOOT_MIN ?
+				   KMALLOC_SHIFT_LOW : ilog2(KMALLOC_MIN_SIZE);
 	}
 
 	if (KMALLOC_MIN_SIZE >= 64) {
@@ -788,10 +825,26 @@ new_kmalloc_cache(int idx, enum kmalloc_cache_type type, slab_flags_t flags)
 void __init create_kmalloc_caches(slab_flags_t flags)
 {
 	int i;
+	const int min_idx = ilog2(KMALLOC_MIN_SIZE);
 	enum kmalloc_cache_type type;
+
+	if (kmalloc_boot_min < cache_line_size() &&
+	    kmalloc_boot_min < KMALLOC_MIN_SIZE) {
+		pr_info("kmalloc: cache lines are %d bytes, no smaller blocks\n",
+			cache_line_size());
+		kmalloc_boot_min = KMALLOC_MIN_SIZE;
+	}
 
 	for (type = KMALLOC_NORMAL; type <= KMALLOC_RECLAIM; type++) {
 		for (i = KMALLOC_SHIFT_LOW; i <= KMALLOC_SHIFT_HIGH; i++) {
+			if (i < min_idx && kmalloc_boot_min == KMALLOC_MIN_SIZE) {
+				/* the next larger blocks serve these sizes too */
+				if (!kmalloc_caches[type][min_idx])
+					new_kmalloc_cache(min_idx, type, flags);
+				kmalloc_caches[type][i] = kmalloc_caches[type][min_idx];
+				continue;
+			}
+
 			if (!kmalloc_caches[type][i])
 				new_kmalloc_cache(i, type, flags);
 
@@ -816,6 +869,10 @@ void __init create_kmalloc_caches(slab_flags_t flags)
 	for (i = 0; i <= KMALLOC_SHIFT_HIGH; i++) {
 		struct kmem_cache *s = kmalloc_caches[KMALLOC_NORMAL][i];
 
+		/* shared with the larger blocks, see above and below */
+		if (i < min_idx && s == kmalloc_caches[KMALLOC_NORMAL][min_idx])
+			continue;
+
 		if (s) {
 			kmalloc_caches[KMALLOC_DMA][i] = create_kmalloc_cache(
 				kmalloc_info[i].name[KMALLOC_DMA],
@@ -824,7 +881,12 @@ void __init create_kmalloc_caches(slab_flags_t flags)
 				kmalloc_info[i].size);
 		}
 	}
+	for (i = KMALLOC_SHIFT_LOW; i < min_idx; i++)
+		if (!kmalloc_caches[KMALLOC_DMA][i])
+			kmalloc_caches[KMALLOC_DMA][i] =
+				kmalloc_caches[KMALLOC_DMA][min_idx];
 #endif
+	pr_info("kmalloc: smallest block %u bytes\n", kmalloc_boot_min);
 }
 #endif /* !CONFIG_SLOB */
 
