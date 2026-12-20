@@ -130,6 +130,8 @@ struct rk817_codec_priv {
 	bool out_l2spk_r2hp;
 	long int playback_path;
 	long int capture_path;
+	/* A playback stream is set up (hw_params to hw_free); volume_lock */
+	bool playback_active;
 
 	struct gpio_desc *spk_ctl_gpio;
 	struct gpio_desc *hp_ctl_gpio;
@@ -665,6 +667,31 @@ static int rk817_playback_path_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * The Class-D speaker amplifier runs only while a playback stream is set up.
+ * Android selects the speaker path when it opens the output during start-up,
+ * long before any sound: with the amplifier on and no I2S clock the BatleXP
+ * G350 squeals until the first playback.
+ *
+ * This follows the stream, not digital_mute(): the audio HAL also changes the
+ * path in the middle of a stream (headphones in or out), and no unmute follows
+ * that, so the path change itself has to switch the amplifier on.
+ */
+static void rk817_classd_update(struct snd_soc_component *component)
+{
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	if (!rk817->playback_active) {
+		snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1,
+					0x69);
+		return;
+	}
+	/* CLASS D enable */
+	snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0xa5);
+	/* restart CLASS D, OCPP/N */
+	snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG2, 0xf7);
+}
+
 static int __rk817_set_playback_path(struct snd_soc_component *component,
 				     long int target)
 {
@@ -723,14 +750,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
 						0x18);
-			/* CLASS D enable */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG1,
-						0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG2,
-						0xf7);
+			rk817_classd_update(component);
 		} else if (!rk817_ext_amp(rk817)) {
 			/* power on dac ibias/l/r */
 			snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
@@ -740,14 +760,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
 						CLASSD_MIXCTL);
-			/* CLASS D enable */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG1,
-						0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG2,
-						0xf7);
+			rk817_classd_update(component);
 		} else {
 			/* HP_CP_EN , CP 2.3V */
 			snd_soc_component_write(component, RK817_CODEC_AHP_CP,
@@ -825,14 +838,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
 						CLASSD_MIXCTL);
-			/* CLASS D enable */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG1,
-						0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component,
-						RK817_CODEC_ACLASSD_CFG2,
-						0xf7);
+			rk817_classd_update(component);
 		}
 
 		snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL,
@@ -1118,9 +1124,27 @@ static int rk817_hw_params(struct snd_pcm_substream *substream,
 	 */
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		mutex_lock(&rk817->volume_lock);
+		rk817->playback_active = true;
 		rk817_repower_playback(component);
 		mutex_unlock(&rk817->volume_lock);
 	}
+
+	return 0;
+}
+
+static int rk817_hw_free(struct snd_pcm_substream *substream,
+			 struct snd_soc_dai *dai)
+{
+	struct snd_soc_component *component = dai->component;
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+
+	mutex_lock(&rk817->volume_lock);
+	rk817->playback_active = false;
+	rk817_classd_update(component);
+	mutex_unlock(&rk817->volume_lock);
 
 	return 0;
 }
@@ -1195,6 +1219,7 @@ static int rk817_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 
 static struct snd_soc_dai_ops rk817_dai_ops = {
 	.hw_params	= rk817_hw_params,
+	.hw_free	= rk817_hw_free,
 	.set_fmt	= rk817_set_dai_fmt,
 	.set_sysclk	= rk817_set_dai_sysclk,
 	.mute_stream	= rk817_digital_mute,
@@ -1284,10 +1309,7 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 				      PWD_DACL_ON | PWD_DACR_ON);
 			/* CLASS D mode */
 			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
-			/* CLASS D enable */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG2, 0xf7);
+			rk817_classd_update(component);
 		} else {
 			/* HP_CP_EN , CP 2.3V */
 			snd_soc_component_write(component, RK817_CODEC_AHP_CP, 0x11);
@@ -1331,10 +1353,7 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 		if (!rk817_ext_amp(rk817)) {
 			/* CLASS D mode */
 			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
-			/* CLASS D enable */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1, 0xa5);
-			/* restart CLASS D, OCPP/N */
-			snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG2, 0xf7);
+			rk817_classd_update(component);
 		}
 		break;
 	default:
