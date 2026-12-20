@@ -6774,6 +6774,16 @@ static void rtl8xxxu_disconnect(struct usb_interface *interface)
 
 	ieee80211_unregister_hw(hw);
 
+	/*
+	 * rtl8xxxu_start() arms ra_watchdog even when an RX URB could not be
+	 * submitted (an adapter dropping off the bus), and mac80211 calls no
+	 * stop after a failed start. The watchdog re-arms itself, so it would
+	 * outlive ieee80211_free_hw() below.
+	 */
+	cancel_work_sync(&priv->rx_urb_wq);
+	cancel_work_sync(&priv->c2hcmd_work);
+	cancel_delayed_work_sync(&priv->ra_watchdog);
+
 	priv->fops->power_off(priv);
 
 	usb_set_intfdata(interface, NULL);
