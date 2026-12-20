@@ -136,5 +136,10 @@
 &rk817 {
 	codec {
 		spk-ctl-gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
+		/* Batch 2601 needs both outputs. Give the amp time to
+		 * settle during PCM prepare so it can play short clicks.
+		 */
+		rockchip,force-spk-hp;
+		spk-mute-delay-ms = <40>;
 	};
 };
