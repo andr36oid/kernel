@@ -126,9 +126,14 @@
 	};
 };
 
-/* no speaker switch in the V05 port */
+/*
+ * Speaker enable on GPIO3_C4, active high, as in soysauce.dtsi. southoz's V05
+ * port deleted it, which leaves the speaker amplifier off (headphones still
+ * work): clone issue #25. The console's own ArkOS DTB and the batch 2551
+ * stock kernel both drive this pin.
+ */
 &rk817 {
 	codec {
-		/delete-property/ spk-ctl-gpios;
+		spk-ctl-gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
 	};
 };
