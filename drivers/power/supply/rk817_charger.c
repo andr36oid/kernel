@@ -279,6 +279,8 @@ struct charger_platform_data {
 	u32 dc_det_level;
 	/* andr36oid,dc-det-needs-power: the detect pin alone can't be trusted */
 	bool dc_det_needs_power;
+	/* andr36oid,dc-det-power-only: no usable detect pin, the PMIC's flag alone */
+	bool dc_det_power_only;
 	/*
 	 * andr36oid,boost-only-for-otg: one port for charging and OTG, fed
 	 * straight from the boost; the boost runs only while an OTG device
@@ -1049,18 +1051,44 @@ static irqreturn_t rk817_charge_dc_det_isr(int irq, void *charger)
  * alone (the genuine R36S: its PMIC never sets the plug-in flag for the
  * charger). "power": the pin and the PMIC's plug-in flag (EE clones: their pin
  * reads "in" with nothing plugged in). "auto": what the device tree says
- * (andr36oid,dc-det-needs-power), else "pin". Kernel Tweaks sets it at runtime.
+ * (andr36oid,dc-det-needs-power, andr36oid,dc-det-power-only), else "pin".
+ * Kernel Tweaks sets it at runtime.
+ *
+ * "pmic": the PMIC's plug-in flag alone, for consoles whose detect pin never
+ * changes. The flag is also set by a charger in the USB port, so that one gets
+ * DC_PMIC_SETTLE_MS to be recognized first. It isn't used while the OTG 5 V is
+ * on: that may set it too, and the plug-in interrupts are off then.
  */
-enum { DC_DET_AUTO, DC_DET_PIN, DC_DET_POWER };
-static const char * const dc_det_modes[] = { "auto", "pin", "power" };
+enum { DC_DET_AUTO, DC_DET_PIN, DC_DET_POWER, DC_DET_PMIC };
+static const char * const dc_det_modes[] = { "auto", "pin", "power", "pmic" };
+#define DC_PMIC_SETTLE_MS	2000
 static int dc_det_mode;
 static struct rk817_charger *dc_det_charger;
 
+static int rk817_charge_dc_mode(struct rk817_charger *charge)
+{
+	int mode = READ_ONCE(dc_det_mode);
+
+	if (mode != DC_DET_AUTO)
+		return mode;
+	if (charge->pdata->dc_det_power_only)
+		return DC_DET_PMIC;
+	return charge->pdata->dc_det_needs_power ? DC_DET_POWER : DC_DET_PIN;
+}
+
 static bool rk817_charge_dc_needs_power(struct rk817_charger *charge)
 {
-	if (dc_det_mode == DC_DET_AUTO)
-		return charge->pdata->dc_det_needs_power;
-	return dc_det_mode == DC_DET_POWER;
+	return rk817_charge_dc_mode(charge) == DC_DET_POWER;
+}
+
+static bool rk817_charge_dc_pmic_only(struct rk817_charger *charge)
+{
+	return rk817_charge_dc_mode(charge) == DC_DET_PMIC;
+}
+
+static bool rk817_charge_otg_active(struct rk817_charger *charge)
+{
+	return charge->otg_in || rk817_charge_get_otg_state(charge);
 }
 
 static int dc_det_mode_set(const char *val, const struct kernel_param *kp)
@@ -1089,13 +1117,18 @@ static const struct kernel_param_ops dc_det_mode_ops = {
 	.get = dc_det_mode_get,
 };
 module_param_cb(dc_det_mode, &dc_det_mode_ops, NULL, 0644);
-MODULE_PARM_DESC(dc_det_mode, "DC charger detection: auto, pin or power");
+MODULE_PARM_DESC(dc_det_mode, "DC charger detection: auto, pin, power or pmic");
 
 static enum charger_t rk817_charge_get_dc_state(struct rk817_charger *charge)
 {
 	int level;
 
-	if (!gpio_is_valid(charge->pdata->dc_det_pin))
+	if (rk817_charge_dc_pmic_only(charge))
+		return rk817_charge_get_plug_in_status(charge) ?
+		       DC_TYPE_DC_CHARGER : DC_TYPE_NONE_CHARGER;
+
+	if (!charge->pdata->support_dc_det ||
+	    !gpio_is_valid(charge->pdata->dc_det_pin))
 		return DC_TYPE_NONE_CHARGER;
 
 	level = gpio_get_value(charge->pdata->dc_det_pin);
@@ -1114,9 +1147,19 @@ static void rk817_charge_dc_det_worker(struct work_struct *work)
 	struct rk817_charger *charge = container_of(work,
 			struct rk817_charger, dc_work.work);
 
+	if (rk817_charge_dc_pmic_only(charge)) {
+		/* looked at again when the OTG 5 V goes off */
+		if (rk817_charge_otg_active(charge))
+			return;
+		/* the charger is in the USB port, that one is handled there */
+		if (!charge->dc_in && (charge->usb_in || charge->ac_in))
+			return;
+	}
+
 	charger = rk817_charge_get_dc_state(charge);
 	/* andr36oid: what each check saw, for plug-ins that go unnoticed */
 	dev_info(charge->dev, "DC check (%s): detect pin %d, PMIC plug-in flag %d, charge state %d: %s\n",
+		 rk817_charge_dc_pmic_only(charge) ? "power chip" :
 		 rk817_charge_dc_needs_power(charge) ? "pin and power" : "pin",
 		 charge->pdata->support_dc_det ?
 		 gpio_get_value(charge->pdata->dc_det_pin) : -1,
@@ -1193,8 +1236,8 @@ static int rk817_charge_init_dc(struct rk817_charger *charge)
 	}
 
 	level = gpio_get_value(charge->pdata->dc_det_pin);
-	charge->dc_charger = rk817_charge_get_dc_state(charge);
-	dc_det_charger = charge;
+	if (!rk817_charge_dc_pmic_only(charge))
+		charge->dc_charger = rk817_charge_get_dc_state(charge);
 
 	if (level)
 		irq_flags = IRQF_TRIGGER_LOW;
@@ -1239,6 +1282,10 @@ static void rk817_charge_host_evt_worker(struct work_struct *work)
 		dev_info(charge->dev, "USB port no longer asks for OTG 5 V\n");
 		rk817_charge_set_otg_state(charge, USB_OTG_POWER_OFF);
 		rk817_charge_set_otg_in(charge, OFFLINE);
+		/* plugged in or out meanwhile, with the interrupts off */
+		if (charge->dc_charger_wq && rk817_charge_dc_pmic_only(charge))
+			queue_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+					   msecs_to_jiffies(DC_PMIC_SETTLE_MS));
 	}
 }
 
@@ -1777,6 +1824,8 @@ static int rk817_charge_parse_dt(struct rk817_charger *charge)
 	}
 	pdata->dc_det_needs_power =
 		of_property_read_bool(np, "andr36oid,dc-det-needs-power");
+	pdata->dc_det_power_only =
+		of_property_read_bool(np, "andr36oid,dc-det-power-only");
 	pdata->boost_only_for_otg =
 		of_property_read_bool(np, "andr36oid,boost-only-for-otg");
 
@@ -1817,11 +1866,18 @@ static void rk817_charge_irq_delay_work(struct work_struct *work)
 		if (charge->dc_charger_wq && rk817_charge_dc_needs_power(charge))
 			queue_delayed_work(charge->dc_charger_wq, &charge->dc_work,
 					   msecs_to_jiffies(10));
+		else if (charge->dc_charger_wq && rk817_charge_dc_pmic_only(charge))
+			mod_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+					 msecs_to_jiffies(DC_PMIC_SETTLE_MS));
 	} else if (charge->plugout_trigger) {
 		dev_info(charge->dev, "PMIC: power out\n");
 		charge->plugout_trigger = 0;
 		rk817_charge_set_chrg_param(charge, USB_TYPE_NONE_CHARGER);
 		rk817_charge_set_chrg_param(charge, DC_TYPE_NONE_CHARGER);
+		/* no pin interrupt that would switch the boost on again */
+		if (charge->dc_charger_wq && rk817_charge_dc_pmic_only(charge))
+			mod_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+					 msecs_to_jiffies(10));
 	} else {
 		DBG("pmic: unknown irq\n");
 	}
@@ -2025,6 +2081,13 @@ static int rk817_charge_probe(struct platform_device *pdev)
 		schedule_delayed_work(&charge->host_work, 0);
 		schedule_delayed_work(&charge->usb_work, 0);
 	}
+
+	/* only now: nothing after this can fail and free it */
+	dc_det_charger = charge;
+	/* a charger that was in before the start gives no plug-in interrupt */
+	if (rk817_charge_dc_pmic_only(charge))
+		queue_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+				   msecs_to_jiffies(DC_PMIC_SETTLE_MS));
 
 	rk817_chage_debug(charge);
 	DBG("driver version: %s\n", CHARGE_DRIVER_VERSION);
