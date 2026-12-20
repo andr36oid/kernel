@@ -432,7 +432,7 @@ static void panfrost_scheduler_start(struct panfrost_queue_state *queue)
 	mutex_unlock(&queue->lock);
 }
 
-static void panfrost_job_timedout(struct drm_sched_job *sched_job)
+static void panfrost_job_handle_timeout(struct drm_sched_job *sched_job)
 {
 	struct panfrost_job *job = to_panfrost_job(sched_job);
 	struct panfrost_device *pfdev = job->pfdev;
@@ -460,6 +460,20 @@ static void panfrost_job_timedout(struct drm_sched_job *sched_job)
 	/* Schedule a reset if there's no reset in progress. */
 	if (!atomic_xchg(&pfdev->reset.pending, 1))
 		schedule_work(&pfdev->reset.work);
+}
+
+/*
+ * The timeout handler reads the job registers. Hold a runtime PM reference of
+ * its own, or a job finishing after the fence check could let the GPU suspend
+ * under it.
+ */
+static void panfrost_job_timedout(struct drm_sched_job *sched_job)
+{
+	struct panfrost_device *pfdev = to_panfrost_job(sched_job)->pfdev;
+
+	pm_runtime_get_noresume(pfdev->dev);
+	panfrost_job_handle_timeout(sched_job);
+	pm_runtime_put_autosuspend(pfdev->dev);
 }
 
 static const struct drm_sched_backend_ops panfrost_sched_ops = {
