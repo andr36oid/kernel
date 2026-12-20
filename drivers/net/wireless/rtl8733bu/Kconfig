@@ -1,0 +1,7 @@
+config RTL8733BU
+	depends on USB && CFG80211
+	tristate "Realtek 8733B USB WiFi"
+	help
+	  Realtek RTL8733BU chipset driver
+	  USB wireless network adapter
+
