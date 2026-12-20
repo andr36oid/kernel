@@ -601,7 +601,8 @@ static int rk817_master_put(struct snd_kcontrol *kcontrol,
 	/* One shared master: accept either channel being changed by itself. */
 	value = left == rk817->master_volume ? right : left;
 	if (value != rk817->master_volume) {
-		if (rk817->hw_master_mode && rk817_active_path_volume(rk817) >= 0) {
+		/* HP -> OFF can leave the headphone DAC powered. */
+		if (rk817->hw_master_mode) {
 			ret = rk817_write_volume(component, MASTER_VOLUME_MAX - value);
 			if (ret < 0)
 				goto out;
@@ -638,10 +639,14 @@ static int rk817_master_switch_put(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 	mutex_lock(&rk817->volume_lock);
 	if (rk817->hw_master_mode != value) {
-		volume = rk817_active_path_volume(rk817);
+		/*
+		 * Apply the hardware master even on OFF. A guest stream can
+		 * unmute the previous HP level before a new route is selected.
+		 * On return to Android only restore an active route's gain.
+		 */
+		volume = value ? MASTER_VOLUME_MAX - rk817->master_volume :
+				 rk817_active_path_volume(rk817);
 		if (volume >= 0) {
-			if (value)
-				volume = MASTER_VOLUME_MAX - rk817->master_volume;
 			ret = rk817_write_volume(component, volume);
 			if (ret < 0)
 				goto out;
