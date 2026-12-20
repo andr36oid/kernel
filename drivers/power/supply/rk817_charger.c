@@ -287,6 +287,7 @@ struct charger_platform_data {
 	 * asks for 5 V
 	 */
 	bool boost_only_for_otg;
+	bool internal_usb_hub;
 	int dc_det_pin;
 	bool support_dc_det;
 	int virtual_power;
@@ -322,6 +323,10 @@ struct rk817_charger {
 	enum charger_t usb_charger;
 	enum charger_t dc_charger;
 	struct regulator *otg5v_rdev;
+	bool hub_ready;
+	bool hub_on;
+	bool hub_inhibit;
+	unsigned long hub_check;
 	u8 ac_in;
 	u8 usb_in;
 	u8 otg_in;
@@ -1069,6 +1074,9 @@ static int rk817_charge_dc_mode(struct rk817_charger *charge)
 {
 	int mode = READ_ONCE(dc_det_mode);
 
+	/* The hub can raise its own detect pin. Always check both inputs. */
+	if (charge->pdata->internal_usb_hub)
+		return DC_DET_POWER;
 	if (mode != DC_DET_AUTO)
 		return mode;
 	if (charge->pdata->dc_det_power_only)
@@ -1141,6 +1149,103 @@ static enum charger_t rk817_charge_get_dc_state(struct rk817_charger *charge)
 	return DC_TYPE_DC_CHARGER;
 }
 
+/*
+ * RGB10 Max 2: the internal hub gets power from DC or, on battery,
+ * from the RK817 switch. Keep the OTG role separate because
+ * rk817_charge_set_otg_state(ON) would mask both charger interrupts.
+ * Only dc_work owns hub_on, except after synchronous cancellation.
+ */
+static int rk817_hub_off(struct rk817_charger *charge)
+{
+	int ret;
+
+	if (!charge->hub_on)
+		return 0;
+	ret = regulator_disable(charge->otg5v_rdev);
+	if (ret) {
+		dev_err_ratelimited(charge->dev, "hub supply disable failed: %d\n", ret);
+		return ret;
+	}
+	charge->hub_on = false;
+	return 0;
+}
+
+static void rk817_hub_update(struct rk817_charger *charge)
+{
+	struct charger_platform_data *pdata = charge->pdata;
+	int plug, ret;
+	bool pin;
+
+	if (!READ_ONCE(charge->hub_ready))
+		return;
+
+	pin = gpio_get_value(pdata->dc_det_pin) == pdata->dc_det_level;
+	plug = rk817_charge_get_plug_in_status(charge);
+	if (plug) {
+		/* External input takes priority. Fail closed on PMIC read errors. */
+		if (charge->hub_on && !charge->hub_inhibit) {
+			/*
+			 * Avoid oscillation if our own 5 V trips PLUG_IN_STS.
+			 * Re-arm only after observing sustained external input.
+			 */
+			charge->hub_inhibit = true;
+			charge->hub_check = jiffies + msecs_to_jiffies(500);
+			mod_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+					 msecs_to_jiffies(500));
+		}
+		rk817_hub_off(charge);
+		rk817_charge_boost_disable(charge);
+		if (plug < 0) {
+			dev_err_ratelimited(charge->dev, "hub input check failed: %d\n", plug);
+			return;
+		}
+		if (pin && charge->hub_inhibit && !charge->hub_on &&
+		    time_after_eq(jiffies, charge->hub_check))
+			charge->hub_inhibit = false;
+		charge->dc_charger = pin ? DC_TYPE_DC_CHARGER : DC_TYPE_NONE_CHARGER;
+		rk817_charge_set_chrg_param(charge, charge->dc_charger);
+		return;
+	}
+
+	charge->dc_charger = DC_TYPE_NONE_CHARGER;
+	rk817_charge_set_chrg_param(charge, charge->dc_charger);
+	/* Our own output can raise PB3. Never start into a high pin. */
+	if (pin || charge->hub_inhibit)
+		return;
+
+	/* A low rail after resume can require a fresh enable. */
+	if (rk817_hub_off(charge))
+		return;
+	ret = rk817_charge_field_write(charge, BOOST_EN, RK817_BOOST_ENABLE);
+	if (ret)
+		goto failed;
+	if (gpio_get_value(pdata->dc_det_pin) == pdata->dc_det_level ||
+	    rk817_charge_get_plug_in_status(charge)) {
+		rk817_charge_boost_disable(charge);
+		return;
+	}
+	ret = regulator_enable(charge->otg5v_rdev);
+	if (ret)
+		goto failed;
+	charge->hub_on = true;
+
+	/*
+	 * POWER_EN_REG(3) is cached. Re-strobe just the switch even if
+	 * enable found it already on. Never replay a cached write-enable
+	 * for the other rails. Bits 7:4 select which bits 3:0 to change.
+	 */
+	ret = regmap_write_bits(charge->regmap, RK817_POWER_EN_REG(3),
+				GENMASK(7, 4) | BIT(2), BIT(6) | BIT(2));
+	if (!ret) {
+		dev_info(charge->dev, "internal USB hub supply requested on battery\n");
+		return;
+	}
+	rk817_hub_off(charge);
+failed:
+	rk817_charge_boost_disable(charge);
+	dev_err_ratelimited(charge->dev, "hub power failed: %d\n", ret);
+}
+
 static void rk817_charge_dc_det_worker(struct work_struct *work)
 {
 	enum charger_t charger;
@@ -1154,6 +1259,11 @@ static void rk817_charge_dc_det_worker(struct work_struct *work)
 		/* the charger is in the USB port, that one is handled there */
 		if (!charge->dc_in && (charge->usb_in || charge->ac_in))
 			return;
+	}
+
+	if (charge->pdata->internal_usb_hub) {
+		rk817_hub_update(charge);
+		return;
 	}
 
 	charger = rk817_charge_get_dc_state(charge);
@@ -1828,6 +1938,13 @@ static int rk817_charge_parse_dt(struct rk817_charger *charge)
 		of_property_read_bool(np, "andr36oid,dc-det-power-only");
 	pdata->boost_only_for_otg =
 		of_property_read_bool(np, "andr36oid,boost-only-for-otg");
+	pdata->internal_usb_hub =
+		of_property_read_bool(np, "andr36oid,internal-usb-hub");
+	if (pdata->internal_usb_hub &&
+	    (!pdata->support_dc_det || !pdata->dc_det_needs_power ||
+	     pdata->dc_det_power_only || pdata->boost_only_for_otg ||
+	     !of_find_property(np, "otg_switch-supply", NULL)))
+		return -EINVAL;
 
 	DBG("input_current:%d\n"
 		"input_min_voltage: %d\n"
@@ -1872,6 +1989,9 @@ static void rk817_charge_irq_delay_work(struct work_struct *work)
 	} else if (charge->plugout_trigger) {
 		dev_info(charge->dev, "PMIC: power out\n");
 		charge->plugout_trigger = 0;
+		if (charge->pdata->internal_usb_hub && READ_ONCE(charge->hub_ready))
+			mod_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+					 msecs_to_jiffies(250));
 		rk817_charge_set_chrg_param(charge, USB_TYPE_NONE_CHARGER);
 		rk817_charge_set_chrg_param(charge, DC_TYPE_NONE_CHARGER);
 		/* no pin interrupt that would switch the boost on again */
@@ -2016,6 +2136,8 @@ static int rk817_charge_probe(struct platform_device *pdev)
 		return ret;
 	}
 	rk817_charge_get_otg5v_regulator(charge);
+	if (charge->pdata->internal_usb_hub && IS_ERR(charge->otg5v_rdev))
+		return PTR_ERR(charge->otg5v_rdev);
 
 	/*
 	 * Host mode from early on (regulator-boot-on, before the USB PHY starts:
@@ -2089,6 +2211,11 @@ static int rk817_charge_probe(struct platform_device *pdev)
 		queue_delayed_work(charge->dc_charger_wq, &charge->dc_work,
 				   msecs_to_jiffies(DC_PMIC_SETTLE_MS));
 
+	if (charge->pdata->internal_usb_hub) {
+		WRITE_ONCE(charge->hub_ready, true);
+		mod_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+				 msecs_to_jiffies(500));
+	}
 	rk817_chage_debug(charge);
 	DBG("driver version: %s\n", CHARGE_DRIVER_VERSION);
 
@@ -2159,6 +2286,10 @@ static int rk817_charge_pm_resume(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct rk817_charger *charge = dev_get_drvdata(&pdev->dev);
 
+	if (charge->pdata->internal_usb_hub && READ_ONCE(charge->hub_ready))
+		mod_delayed_work(charge->dc_charger_wq, &charge->dc_work,
+				 msecs_to_jiffies(250));
+
 	/* resume sleep boost5v and otg5v */
 	if (charge->otg_slp_state)
 		rk817_charge_otg_slp_enable(charge);
@@ -2179,6 +2310,11 @@ static void rk817_charger_shutdown(struct platform_device *dev)
 		cancel_delayed_work_sync(&charge->discnt_work);
 	}
 
+	if (charge->pdata->internal_usb_hub) {
+		WRITE_ONCE(charge->hub_ready, false);
+		cancel_delayed_work_sync(&charge->dc_work);
+		rk817_hub_off(charge);
+	}
 	rk817_charge_set_otg_state(charge, USB_OTG_POWER_OFF);
 	rk817_charge_boost_disable(charge);
 	disable_irq(charge->plugin_irq);
