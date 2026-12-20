@@ -51,6 +51,8 @@
 #include <linux/sched/clock.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/timekeeping.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <linux/workqueue.h>
@@ -184,6 +186,49 @@ static void sleep_wdt_dump_blocked(void)
 }
 
 /*
+ * A shutdown step is a child of init that init waits for, so the newest child,
+ * its newest child and so on name the step that was running. init's own stack
+ * shows whether it waits for that step or is stuck itself. The caller is an
+ * interrupt: RCU only, no tasklist_lock.
+ */
+static void sleep_wdt_dump_shutdown_step(void)
+{
+	struct task_struct *parent = &init_task, *p, *newest;
+	int depth;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		if (is_global_init(p)) {
+			parent = p;
+			break;
+		}
+	}
+	if (!is_global_init(parent))
+		goto out;
+	pr_emerg("sleep watchdog: init, then the newest process under it:\n");
+	sched_show_task(parent);
+	for (depth = 0; depth < 4; depth++) {
+		newest = NULL;
+		for_each_process(p) {
+			if (rcu_dereference(p->real_parent) != parent)
+				continue;
+			if (!newest || p->start_time > newest->start_time)
+				newest = p;
+		}
+		if (!newest)
+			break;
+		pr_emerg("sleep watchdog: step %s (pid %d), started %llu s ago\n",
+			 newest->comm, task_pid_nr(newest),
+			 div_u64(ktime_get_mono_fast_ns() - newest->start_time,
+				 NSEC_PER_SEC));
+		sched_show_task(newest);
+		parent = newest;
+	}
+out:
+	rcu_read_unlock();
+}
+
+/*
  * The rk_timer wakes the cores out of their idle states (those stop each core's own
  * timer). Freezes so far looked like no timer firing on any core for minutes, so
  * its clocks and registers go into the dump, plus every core's timers.
@@ -301,6 +346,9 @@ static irqreturn_t sleep_wdt_irq(int irq, void *data)
 	show_workqueue_state();
 	/* last, it's long: each core's tick device, the broadcast one, pending hrtimers */
 	sysrq_timer_list_show();
+	/* after the long part, so the end of the saved log always has it */
+	if (sw_shutdown)
+		sleep_wdt_dump_shutdown_step();
 	/* the panic saves the log in ramoops; the next timeout resets */
 	if (sw_shutdown)
 		panic("shutdown hung");
@@ -623,8 +671,15 @@ static struct notifier_block sleep_cpus_pm_nb = {
  * was flat; now the watchdog is kicked for SHUTDOWN_WATCH_S, then left to run
  * out: its interrupt dumps the cores and panics (ramoops keeps it), the next
  * timeout resets. A restart stops it at the end (syscore .shutdown).
+ *
+ * SHUTDOWN_WATCH_S has to cover what Android allows its own steps, or a slow
+ * shutdown that still moves is cut off while vold unmounts (seen at 82 s):
+ *   180 s  init's "on shutdown": magiskd 120, container drain 30, subsystem 30
+ *     6 s  init stopping the services and unmounting (ro.build.shutdown_timeout)
+ *   120 s  vold: container 10 + subsystem 30, once itself and once per card (2)
+ *   306 s  in all. The rest is for steps without a limit, like the file check.
  */
-#define SHUTDOWN_WATCH_S	60
+#define SHUTDOWN_WATCH_S	330
 #define SHUTDOWN_KICK_S		10
 static unsigned int shutdown_kicks;
 
