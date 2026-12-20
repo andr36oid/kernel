@@ -206,6 +206,12 @@ void ieee80211_led_exit(struct ieee80211_local *local)
 		led_trigger_unregister(&local->rx_led);
 
 	if (local->tpt_led_trigger) {
+		/*
+		 * The timer walks the trigger's LEDs: stop it before both go
+		 * away, whatever state an unplugged adapter left it in.
+		 */
+		local->tpt_led_trigger->running = false;
+		del_timer_sync(&local->tpt_led_trigger->timer);
 		led_trigger_unregister(&local->tpt_led);
 		kfree(local->tpt_led_trigger);
 	}
