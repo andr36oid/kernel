@@ -26,6 +26,7 @@
 #include <linux/ctype.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -152,6 +153,14 @@ struct panel_simple {
 	int init_error;
 	bool power_invert;
 	bool no_hpd;
+	/*
+	 * andr36oid,min-off-ms: the panel stays powered off (supply, enable
+	 * line, reset) at least this long before it is powered on again. A
+	 * quick screen off and on powered it up again about 20 ms after
+	 * power-off (unprepare-delay-ms), before its power had drained.
+	 */
+	u32 min_off_ms;
+	ktime_t off_since;
 
 	const struct panel_desc *desc;
 
@@ -446,12 +455,27 @@ static int panel_simple_get_non_edid_modes(struct panel_simple *panel,
 	return num;
 }
 
+static void panel_simple_wait_min_off(struct panel_simple *p)
+{
+	s64 off_ms;
+
+	if (!p->min_off_ms || !ktime_to_ns(p->off_since))
+		return;
+	off_ms = ktime_ms_delta(ktime_get(), p->off_since);
+	if (off_ms < 0 || off_ms >= p->min_off_ms)
+		return;
+	dev_info(p->base.dev, "DISPLAY-DIAG: panel off only %lld ms, waiting %lld ms more\n",
+		 off_ms, p->min_off_ms - off_ms);
+	panel_simple_msleep(p->min_off_ms - off_ms);
+}
+
 static int panel_simple_regulator_enable(struct panel_simple *p)
 {
 	int err = 0;
 
 	if (p->supply_prepared)
 		return 0;
+	panel_simple_wait_min_off(p);
 	if (p->power_invert) {
 		err = regulator_is_enabled(p->supply);
 		if (err < 0)
@@ -484,8 +508,10 @@ static int panel_simple_regulator_disable(struct panel_simple *p)
 	} else {
 		err = regulator_disable(p->supply);
 	}
-	if (!err)
+	if (!err) {
 		p->supply_prepared = false;
+		p->off_since = ktime_get();
+	}
 	return err;
 }
 
@@ -1112,6 +1138,7 @@ static int panel_simple_probe(struct device *dev, const struct panel_desc *desc)
 	}
 
 	panel->power_invert = of_property_read_bool(dev->of_node, "power-invert");
+	of_property_read_u32(dev->of_node, "andr36oid,min-off-ms", &panel->min_off_ms);
 
 	ddc = of_parse_phandle(dev->of_node, "ddc-i2c-bus", 0);
 	if (ddc) {

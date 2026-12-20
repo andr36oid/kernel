@@ -198,6 +198,12 @@
 &dsi {
 	panel@0 {
 		enable-gpios = <&gpio1 RK_PC2 GPIO_ACTIVE_LOW>;
+		/*
+		 * Keep the panel powered off (enable line low, reset held) at
+		 * least this long: a quick screen off and on (clone issue
+		 * #24) left the screen dark. vcc_lcd itself is always on.
+		 */
+		andr36oid,min-off-ms = <500>;
 	};
 };
 
