@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * EXPERIMENTAL. AISLPC R36T Max, textured shell, one SD slot.
+ * The working R36 Max display and controls are common to both profiles.
+ */
+#include "rk3326-r36s-clone-r36max.dts"
+
+/ {
+	model = "R36T Max (experimental)";
+
+	/* ROCKNIX supports-rk912, PA2 power and PA5 wake. Use the K36S BSP binding. */
+	wireless-wlan {
+		wifi_chip_type = "rk915";
+		WIFI,poweren_gpio = <&gpio0 RK_PA2 GPIO_ACTIVE_HIGH>;
+		WIFI,host_wake_irq = <&gpio0 RK_PA5 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&sdio {
+	/delete-property/ andr36oid,second-card-slot;
+	pinctrl-0 = <&sdio_bus4 &sdio_cmd &sdio_clk>;
+	/delete-property/ supports-sd;
+	/delete-property/ cd-gpios;
+	/delete-property/ card-detect-delay;
+	/delete-property/ cap-mmc-highspeed;
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	/delete-property/ vmmc-supply;
+	/delete-property/ vqmmc-supply;
+	max-frequency = <50000000>;
+	supports-sdio;
+	supports-rk915;
+	keep-power-in-suspend;
+	no-sd;
+	no-mmc;
+};
+
+/* Leave the two unverified work outputs alone. Stock names PB3 dc-det
+ * without assigning it to the charger. Keep the separate status LED. */
+&leds {
+	status = "disabled";
+	/delete-node/ work-blue;
+	/delete-node/ work-red;
+};
+
+&led_pins {
+	rockchip,pins =
+		<0 RK_PA0 RK_FUNC_GPIO &pcfg_pull_none>,
+		<0 RK_PC1 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&pinctrl {
+	rumble {
+		r36tmax_motor: motor-pin {
+			rockchip,pins = <3 RK_PA6 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+	};
+};
+
+&joypad {
+	/* Both right-stick axes are reversed relative to the R36 Max. */
+	invert-absrx;
+	invert-absry;
+	pinctrl-0 = <&btn_pins &r36tmax_motor>;
+	/* Stock GPIO3_A6. Keep pwms for the older recovery kernels. */
+	/delete-property/ andr36oid,no-rumble;
+	rumble-gpios = <&gpio3 RK_PA6 GPIO_ACTIVE_HIGH>;
+};
+
+&rk817 {
+	codec {
+		/* The textured board uses the RK817 speaker output. */
+		/delete-property/ use-ext-amplifier;
+	};
+
+	charger {
+		/*
+		 * GPIO3_A5 stays low while the PMIC sees the charger.
+		 * Keep the inherited pin and power check as a fallback for
+		 * kernels predating the PMIC-only detection mode.
+		 */
+		andr36oid,dc-det-power-only;
+	};
+};

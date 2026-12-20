@@ -4,7 +4,7 @@
  * files you replace so you can go back.
  *
  * R36 Ultra (GR36-MB V1.1 board, eMMC model): EE clone G80 wiring, 720x720
- * panel, RK915 SDIO Wi-Fi, RGB status LED, rumble motor on GPIO3_A6.
+ * panel, RK915 SDIO Wi-Fi, RGB status LED, rumble GPIO in stock DT.
  * 720x720 like the R36S Plus; the normal andr36oid image runs on it.
  * The stock firmware lives on eMMC; see the experimental DTB readme.
  * Panel, Wi-Fi, LED and motor values from the stock DTB dumped from the
@@ -133,7 +133,8 @@
  */
 
 /*
- * rumble motor, driven by the joypad so games see it as gamepad rumble.
+ * The stock DT describes a motor line. The tested Ultra has no motor
+ * fitted. Retain the wiring for variants that populate it.
  * Active high as in the K4uanGP and dArkOSRE GR36 ports and the XF35H/XF40H
  * stock DTBs (the stock "motor-gpio" here carries an active-low flag, but
  * its vendor driver is not known to read it). led_pins keeps the pin

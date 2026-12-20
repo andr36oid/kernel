@@ -235,6 +235,18 @@ struct joypad {
 	bool rumble;
 	/* percent of the asked strength the motor gets, rumble_strength */
 	u32 rumble_strength;
+
+	/* GPIO pulse state. Callbacks and work synchronize on pulse_lock. */
+	spinlock_t pulse_lock;
+	struct delayed_work pulse_work;
+	ktime_t pulse_until;
+	u32 rumble_min_ms; /* minimum high time for a new pulse, 0 disables */
+	u32 pulse_pending;
+	unsigned int pulse_blocked;
+	bool pulse_enabled;
+	bool pulse_requested;
+	bool pulse_high;
+
 	u16 level;
 	u16 boost_weak;
 	u16 boost_strong;
@@ -325,6 +337,144 @@ static void stick_apply_deadzone(int *x, int *y, int deadzone, int range)
 	*y = (int)clamp_t(s64, div64_s64((s64)*y * (s64)(m - dz) * range, div),
 			  -range, range);
 }
+
+/* FF callbacks can run in atomic context. GPIO writes run on the workqueue. */
+#define PULSE_CLOSED BIT(0)
+#define PULSE_ASLEEP BIT(1)
+#define PULSE_REMOVED BIT(2)
+#define PULSE_MUTED BIT(3)
+#define PULSE_DEFAULT_MS 80
+#define PULSE_MAX_MS 150
+
+static void gpio_pulse_request(struct joypad *pad, u32 magnitude)
+{
+	unsigned long flags;
+	bool on;
+
+	spin_lock_irqsave(&pad->pulse_lock, flags);
+	if (!pad->pulse_blocked) {
+		on = magnitude * READ_ONCE(pad->rumble_strength) / 100 != 0;
+		/* Latch short starts even if the stop beats the worker. */
+		if (on && !pad->pulse_requested &&
+		    pad->rumble_min_ms > pad->pulse_pending)
+			pad->pulse_pending = pad->rumble_min_ms;
+		pad->pulse_requested = on;
+		mod_delayed_work(system_wq, &pad->pulse_work, 0);
+	}
+	spin_unlock_irqrestore(&pad->pulse_lock, flags);
+}
+
+static void gpio_pulse_work(struct work_struct *work)
+{
+	struct joypad *pad = container_of(work, struct joypad, pulse_work.work);
+	unsigned long flags;
+	ktime_t now;
+	u32 hold;
+
+	spin_lock_irqsave(&pad->pulse_lock, flags);
+	if (pad->pulse_blocked)
+		goto out;
+
+	hold = pad->pulse_pending;
+	pad->pulse_pending = 0;
+	if (!pad->pulse_high && (pad->pulse_requested || hold)) {
+		spin_unlock_irqrestore(&pad->pulse_lock, flags);
+		gpiod_set_value_cansleep(pad->rumble_gpio, 1);
+		spin_lock_irqsave(&pad->pulse_lock, flags);
+		pad->pulse_high = true;
+		/* Mute and teardown cancel this work and force low. */
+		if (pad->pulse_blocked || !READ_ONCE(pad->rumble_strength))
+			goto out;
+	}
+
+	now = ktime_get();
+	if (hold) {
+		ktime_t until = ktime_add_ms(now, hold);
+
+		if (ktime_before(pad->pulse_until, until))
+			pad->pulse_until = until;
+	}
+	if (!pad->pulse_high || pad->pulse_requested || pad->pulse_pending)
+		goto out;
+	if (ktime_before(now, pad->pulse_until)) {
+		unsigned int ms = ktime_ms_delta(pad->pulse_until, now) + 1;
+
+		/* Round up and recheck the deadline on wake. */
+		mod_delayed_work(system_wq, &pad->pulse_work, msecs_to_jiffies(ms));
+		goto out;
+	}
+	pad->pulse_high = false;
+	spin_unlock_irqrestore(&pad->pulse_lock, flags);
+	gpiod_set_value_cansleep(pad->rumble_gpio, 0);
+	return;
+out:
+	spin_unlock_irqrestore(&pad->pulse_lock, flags);
+}
+
+/* Caller holds pad->lock, serializing close, suspend, removal and mute. */
+static void gpio_pulse_block(struct joypad *pad, unsigned int reason, bool block)
+{
+	unsigned long flags;
+	bool stop;
+
+	if (!pad->pulse_enabled)
+		return;
+	spin_lock_irqsave(&pad->pulse_lock, flags);
+	stop = block && !pad->pulse_blocked;
+	if (block) {
+		pad->pulse_blocked |= reason;
+		pad->pulse_requested = false;
+		pad->pulse_pending = 0;
+		pad->pulse_until = 0;
+	} else {
+		pad->pulse_blocked &= ~reason;
+	}
+	spin_unlock_irqrestore(&pad->pulse_lock, flags);
+	if (stop) {
+		cancel_delayed_work_sync(&pad->pulse_work);
+		gpiod_set_value_cansleep(pad->rumble_gpio, 0);
+		pad->pulse_high = false;
+	}
+}
+
+static void gpio_pulse_mute(struct joypad *pad)
+{
+	gpio_pulse_block(pad, PULSE_MUTED, true);
+	gpio_pulse_block(pad, PULSE_MUTED, false);
+}
+
+static ssize_t rumble_min_ms_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct joypad *pad = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(pad->rumble_min_ms));
+}
+
+static ssize_t rumble_min_ms_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct joypad *pad = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int ms;
+
+	if (kstrtouint(buf, 10, &ms) || ms > PULSE_MAX_MS)
+		return -EINVAL;
+	spin_lock_irqsave(&pad->pulse_lock, flags);
+	WRITE_ONCE(pad->rumble_min_ms, ms);
+	spin_unlock_irqrestore(&pad->pulse_lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(rumble_min_ms);
+
+static struct attribute *pulse_attrs[] = {
+	&dev_attr_rumble_min_ms.attr,
+	NULL,
+};
+static const struct attribute_group pulse_group = {
+	.attrs = pulse_attrs,
+};
 
 static int pwm_vibrator_start(struct joypad *joypad)
 {
@@ -1311,7 +1461,9 @@ static ssize_t joypad_store_rumble_strength(struct device *dev,
 	if (kstrtouint(buf, 10, &v) || v > 100)
 		return -EINVAL;
 	mutex_lock(&joypad->lock);
-	joypad->rumble_strength = v;
+	WRITE_ONCE(joypad->rumble_strength, v);
+	if (!v && joypad->pulse_enabled)
+		gpio_pulse_mute(joypad);
 	mutex_unlock(&joypad->lock);
 	return count;
 }
@@ -1911,6 +2063,21 @@ static void joypad_report_axis(struct joypad *joypad, struct input_dev *input,
 			 direction->invert ? -adc->value : adc->value);
 }
 
+/* Limit the calibrated vector without changing points inside the circle. */
+static void stick_cap_radius(int *x, int *y, int range)
+{
+	unsigned long r2 = (s64)*x * *x + (s64)*y * *y;
+	unsigned long r;
+
+	if (r2 <= (unsigned long)range * range)
+		return;
+	r = int_sqrt(r2);
+	if (r * r < r2)
+		r++;
+	*x = div_s64((s64)*x * range, (int)r);
+	*y = div_s64((s64)*y * range, (int)r);
+}
+
 static void joypad_stick_report(struct joypad *joypad,
 				struct input_dev *input,
 				const struct stick_cal *cal, unsigned int xyswap)
@@ -1927,6 +2094,8 @@ static void joypad_stick_report(struct joypad *joypad,
 	memcpy(out, norm, sizeof(out));
 	stick_apply_deadzone(&out[0], &out[1], cal->deadzone, range);
 	stick_apply_deadzone(&out[2], &out[3], cal->deadzone, range);
+	stick_cap_radius(&out[0], &out[1], range);
+	stick_cap_radius(&out[2], &out[3], range);
 
 	/* scale each stick's travel toward centre to reduce its sensitivity */
 	if (sens_l != 100) {
@@ -2140,6 +2309,7 @@ static void joypad_open(struct input_polled_dev *poll_dev)
 	/* button report enable */
 	mutex_lock(&joypad->lock);
 	joypad->enable = true;
+	gpio_pulse_block(joypad, PULSE_CLOSED, false);
 	mutex_unlock(&joypad->lock);
 
 	joypad_button_irq_enable(joypad, true);
@@ -2162,10 +2332,13 @@ static void joypad_close(struct input_polled_dev *poll_dev)
 	/* button report disable */
 	mutex_lock(&joypad->lock);
 	joypad->enable = false;
+	gpio_pulse_block(joypad, PULSE_CLOSED, true);
 	mutex_unlock(&joypad->lock);
-	
-	cancel_work_sync(&joypad->play_work);
-	pwm_vibrator_stop(joypad);
+
+	if (!joypad->pulse_enabled) {
+		cancel_work_sync(&joypad->play_work);
+		pwm_vibrator_stop(joypad);
+	}
 
 	dev_info(joypad->dev, "%s : closed\n", __func__);
 }
@@ -2646,6 +2819,14 @@ static int rumble_play_effect(struct input_dev *dev, void *data, struct ff_effec
 		boosted_level = effect->u.rumble.weak_magnitude + joypad->boost_weak;
 
 	boosted_level = CLAMP(boosted_level, 0, 0xffff);
+	if (joypad->pulse_enabled) {
+		/* A stop stays a stop even when weak boost is set. */
+		if (!effect->u.rumble.strong_magnitude &&
+		    !effect->u.rumble.weak_magnitude)
+			boosted_level = 0;
+		gpio_pulse_request(joypad, boosted_level);
+		return 0;
+	}
 	joypad->level = (u16)(boosted_level * joypad->rumble_strength / 100);
 	
 	dev_dbg(joypad->dev, "joypad->level = %d", joypad->level);
@@ -2666,7 +2847,7 @@ static int joypad_rumble_setup(struct device *dev, struct joypad *joypad)
 		joypad->rumble_strength = 100;
 
 	/*
-	 * Clones with a motor on a plain GPIO (XF35H, XF40H, R36 Ultra) set
+	 * Clones with a motor on a plain GPIO (e.g. R36T Max) set
 	 * rumble-gpios; the motor starts off. Boards without it keep the PWM.
 	 */
 	joypad->rumble_gpio = devm_gpiod_get_optional(dev, "rumble",
@@ -2678,7 +2859,17 @@ static int joypad_rumble_setup(struct device *dev, struct joypad *joypad)
 			return err;
 		dev_err(dev, "rumble gpio error %d, trying the PWM\n", err);
 	} else if (joypad->rumble_gpio) {
-		dev_info(dev, "rumble motor on a GPIO\n");
+		spin_lock_init(&joypad->pulse_lock);
+		INIT_DELAYED_WORK(&joypad->pulse_work, gpio_pulse_work);
+		joypad->rumble_min_ms = PULSE_DEFAULT_MS;
+		joypad->pulse_blocked = PULSE_CLOSED;
+		err = devm_device_add_group(dev, &pulse_group);
+		if (err)
+			return err;
+		mutex_lock(&joypad->lock);
+		joypad->pulse_enabled = true;
+		mutex_unlock(&joypad->lock);
+		dev_info(dev, "rumble GPIO configured\n");
 		joypad->rumble = true;
 		return 0;
 	}
@@ -3050,6 +3241,9 @@ static int __maybe_unused joypad_suspend(struct device *dev)
 	struct joypad *joypad = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&joypad->centre_work);
+	mutex_lock(&joypad->lock);
+	gpio_pulse_block(joypad, PULSE_ASLEEP, true);
+	mutex_unlock(&joypad->lock);
 	cancel_work_sync(&joypad->play_work);
 	if (joypad->level)
 		pwm_vibrator_stop(joypad);
@@ -3078,6 +3272,10 @@ static int __maybe_unused joypad_resume(struct device *dev)
 
 	if (joypad->level)
 		pwm_vibrator_start(joypad);
+
+	mutex_lock(&joypad->lock);
+	gpio_pulse_block(joypad, PULSE_ASLEEP, false);
+	mutex_unlock(&joypad->lock);
 
 	/* restore the LED mode (re-arms the carrier if needed) */
 	if (joypad->led_have)
@@ -3170,6 +3368,7 @@ static int joypad_remove(struct platform_device *pdev)
 
 	mutex_lock(&joypad->lock);
 	joypad->centre_dead = true;
+	gpio_pulse_block(joypad, PULSE_REMOVED, true);
 	mutex_unlock(&joypad->lock);
 	cancel_delayed_work_sync(&joypad->centre_work);
 
