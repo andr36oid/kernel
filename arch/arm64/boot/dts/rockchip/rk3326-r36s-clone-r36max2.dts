@@ -9,9 +9,10 @@
  *
  * Three buttons sit on other pins than on the G80 (stock DTB): R2
  * GPIO3_A0, L2 GPIO3_A6, Fn GPIO3_D2. Sticks: mux order 3 2 0 1.
- * Not carried over (needs hardware): the stock DTB switches USB power on
- * GPIO3_A4 active low (G80: active high) and has a second power switch
- * on GPIO0_A1 for the wifi module.
+ * From the console's own XiFan ArkOS DTB (clone issue 28, board
+ * XFR36MAX2-V8-WIFI-IT-EMMC-20260930): USB power on GPIO3_A4 is active low
+ * (G80: active high), the Wi-Fi module has its own power switch on GPIO0_A1
+ * (active low, always on), and a rumble motor runs on PWM0 as on the R36S.
  * Boot with androidboot.lcd_density=304 as on the R46H.
  *
  * Panel values (delays, size, flags, init and exit sequence, timing) are
@@ -29,6 +30,7 @@
 };
 
 &joypad {
+	/delete-property/ andr36oid,no-rumble;
 	amux-channel-mapping = <3 2 0 1>;
 	/delete-property/ invert-absy;
 	invert-absry;
@@ -43,6 +45,29 @@
 	sw21 {
 		gpios = <&gpio3 RK_PA6 GPIO_ACTIVE_LOW>;
 	};
+};
+
+/ {
+	vbus_wifi: vbus-wifi {
+		compatible = "regulator-fixed";
+		regulator-name = "vbus_wifi";
+		gpio = <&gpio0 RK_PA1 GPIO_ACTIVE_LOW>;
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		vin-supply = <&vccsys>;
+	};
+};
+
+&vcc_host {
+	gpio = <&gpio3 RK_PA4 GPIO_ACTIVE_LOW>;
+	/delete-property/ enable-active-high;
+};
+
+/* the R36S rumble pin with PWM0, as in the stock DTB */
+&pwm0 {
+	pinctrl-0 = <&pwm0_pin>;
 };
 
 &pinctrl {
