@@ -1335,9 +1335,13 @@ static int rk817_pm_notify(struct notifier_block *nb, unsigned long event,
 
 	mutex_lock(&rk817->volume_lock);
 	if (rk817_keep_spk(rk817) && !rk817->playback_active) {
-		rk817->analog_live = false;
 		rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 0);
-		__rk817_set_playback_path(rk817->component, OFF);
+		/*
+		 * The path itself stays: the audio HAL reads it back and does
+		 * not play into one that somebody else switched off.
+		 */
+		rk817->analog_live = false;
+		rk817_classd_update(rk817->component);
 	}
 	rk817->analog_live = false;
 	mutex_unlock(&rk817->volume_lock);
