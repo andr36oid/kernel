@@ -719,6 +719,8 @@ static void rk817_classd_update(struct snd_soc_component *component)
 	if (!rk817->playback_active) {
 		if (rk817_keep_spk(rk817))
 			return;
+		/* Off now: spk_keep_on set later must not take it for on. */
+		rk817->analog_live = false;
 		snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1,
 					0x69);
 		return;
