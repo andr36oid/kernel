@@ -12,6 +12,7 @@
  * Author: Wadim Egorov <w.egorov@phytec.de>
  */
 
+#include <linux/a36_kernel_trial.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/rk808.h>
@@ -680,6 +681,42 @@ static const struct regmap_irq_chip rk818_irq_chip = {
 };
 
 static struct i2c_client *rk808_i2c_client;
+
+#if IS_BUILTIN(CONFIG_DW_WATCHDOG) && IS_BUILTIN(CONFIG_MFD_RK808)
+/* Only the system PMIC of a strict test boot. Serialize against unbind;
+ * the independent DesignWare timer remains live even if I2C is stuck.
+ */
+static DEFINE_MUTEX(rk817_trial_lock);
+static struct rk808 *rk817_trial_pmic;
+
+void rk817_trial_restart(void)
+{
+	struct rk808 *pmic;
+	int ret;
+
+	mutex_lock(&rk817_trial_lock);
+	pmic = rk817_trial_pmic;
+	if (!pmic)
+		goto out;
+
+	/* RK817 SYS_CFG3: select PMU restart first, then pulse DEV_RST
+	 * (bit 2). Never copy the DEV_SLP or DEV_OFF commands back to
+	 * the device. Leave SLP polarity and function untouched.
+	 */
+	pr_emerg("trial: restart stalled; requesting RK817 restart\n");
+	ret = regmap_write_bits(pmic->regmap, RK817_SYS_CFG(3),
+				RK817_RST_FUNC_MSK | GENMASK(2, 0),
+				RK817_RST_FUNC_DEV);
+	if (!ret)
+		ret = regmap_write_bits(pmic->regmap, RK817_SYS_CFG(3),
+					RK817_RST_FUNC_MSK | GENMASK(2, 0),
+					RK817_RST_FUNC_DEV | BIT(2));
+	if (ret)
+		pr_err("trial: RK817 restart failed: %d\n", ret);
+out:
+	mutex_unlock(&rk817_trial_lock);
+}
+#endif
 static struct rk808_reg_data *suspend_reg, *resume_reg;
 static int suspend_reg_num, resume_reg_num;
 
@@ -1341,6 +1378,13 @@ static int rk808_probe(struct i2c_client *client,
 
 	pm_off = of_property_read_bool(np, "rockchip,system-power-controller");
 	if (pm_off) {
+#if IS_BUILTIN(CONFIG_DW_WATCHDOG) && IS_BUILTIN(CONFIG_MFD_RK808)
+		if (rk808->variant == RK817_ID && a36_kernel_trial_requested()) {
+			mutex_lock(&rk817_trial_lock);
+			rk817_trial_pmic = rk808;
+			mutex_unlock(&rk817_trial_lock);
+		}
+#endif
 		if (!pm_power_off_prepare)
 			pm_power_off_prepare = rk808->pm_pwroff_prep_fn;
 
@@ -1373,6 +1417,15 @@ err_irq:
 static int rk808_remove(struct i2c_client *client)
 {
 	struct rk808 *rk808 = i2c_get_clientdata(client);
+
+#if IS_BUILTIN(CONFIG_DW_WATCHDOG) && IS_BUILTIN(CONFIG_MFD_RK808)
+	if (a36_kernel_trial_requested()) {
+		mutex_lock(&rk817_trial_lock);
+		if (rk817_trial_pmic == rk808)
+			rk817_trial_pmic = NULL;
+		mutex_unlock(&rk817_trial_lock);
+	}
+#endif
 
 	regmap_del_irq_chip(client->irq, rk808->irq_data);
 

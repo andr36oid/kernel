@@ -778,6 +778,9 @@ static int __init dw_wdt_register(void)
 
 	if (dw_wdt_registered)
 		return 0;
+	/* A rebind would otherwise start a fresh trial budget. */
+	if (a36_trial_limit)
+		dw_wdt_driver.driver.suppress_bind_attrs = true;
 	ret = platform_driver_register(&dw_wdt_driver);
 	if (!ret)
 		dw_wdt_registered = true;
