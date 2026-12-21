@@ -21,6 +21,8 @@
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
+#include <linux/notifier.h>
 #include <linux/regmap.h>
 #include <sound/core.h>
 #include <sound/pcm_params.h>
@@ -56,6 +58,17 @@ static int spk_amp = -1;
 module_param(spk_amp, int, 0644);
 MODULE_PARM_DESC(spk_amp,
 	"Speaker amplifier: -1 from the device tree, 0 built-in Class-D, 1 external");
+
+/*
+ * The speaker amplifier needs a moment to wake up, so on some boards the first
+ * short sound after a silence is lost. With spk_keep_on set it stays on between
+ * sounds (stock firmware does the same): nothing is lost, but its hiss stays
+ * too. It is still switched off for headphones and for a system suspend.
+ */
+static bool spk_keep_on;
+module_param(spk_keep_on, bool, 0644);
+MODULE_PARM_DESC(spk_keep_on,
+	"Keep the speaker amplifier on between sounds, so the first one is not lost");
 
 #define DBG(args...) \
 	do { \
@@ -132,6 +145,10 @@ struct rk817_codec_priv {
 	long int capture_path;
 	/* A playback stream is set up (hw_params to hw_free); volume_lock */
 	bool playback_active;
+	/* spk_keep_on: the analog stage was powered for a stream and still is */
+	bool analog_live;
+	unsigned int live_rate;
+	struct notifier_block pm_nb;
 
 	struct gpio_desc *spk_ctl_gpio;
 	struct gpio_desc *hp_ctl_gpio;
@@ -146,6 +163,19 @@ static bool rk817_ext_amp(struct rk817_codec_priv *rk817)
 	if (spk_amp > 0)
 		return true;
 	return rk817->use_ext_amplifier;
+}
+
+static bool rk817_spk_path(long int path)
+{
+	return path == SPK_PATH || path == RING_SPK ||
+	       path == SPK_HP || path == RING_SPK_HP;
+}
+
+/* The speaker stays powered although nothing plays. */
+static bool rk817_keep_spk(struct rk817_codec_priv *rk817)
+{
+	return spk_keep_on && rk817->analog_live &&
+	       rk817_spk_path(rk817->playback_path);
 }
 
 static const struct reg_default rk817_reg_defaults[] = {
@@ -687,6 +717,8 @@ static void rk817_classd_update(struct snd_soc_component *component)
 	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
 
 	if (!rk817->playback_active) {
+		if (rk817_keep_spk(rk817))
+			return;
 		snd_soc_component_write(component, RK817_CODEC_ACLASSD_CFG1,
 					0x69);
 		return;
@@ -712,6 +744,14 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 		    __func__);
 		return 0;
 	}
+
+	/* The path stays as it is; the next one starts from there. */
+	if (target == OFF && rk817_keep_spk(rk817))
+		return 0;
+
+	/* A new path with nothing playing: the next stream powers it up fully. */
+	if (target == OFF || !rk817->playback_active)
+		rk817->analog_live = false;
 
 	pre_path = rk817->playback_path;
 	rk817->playback_path = target;
@@ -1088,8 +1128,10 @@ static void rk817_repower_playback(struct snd_soc_component *component)
 	if (path == OFF)
 		return;
 
+	rk817->analog_live = false;	/* or OFF would keep the speaker */
 	__rk817_set_playback_path(component, OFF);
 	__rk817_set_playback_path(component, path);
+	rk817->analog_live = true;
 }
 
 static int rk817_hw_params(struct snd_pcm_substream *substream,
@@ -1130,7 +1172,9 @@ static int rk817_hw_params(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		mutex_lock(&rk817->volume_lock);
 		rk817->playback_active = true;
-		rk817_repower_playback(component);
+		if (!rk817_keep_spk(rk817) || rk817->live_rate != rate)
+			rk817_repower_playback(component);
+		rk817->live_rate = rate;
 		mutex_unlock(&rk817->volume_lock);
 	}
 
@@ -1174,7 +1218,8 @@ static int rk817_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 					      DACMT_ENABLE, DACMT_DISABLE);
 
 	if (mute) {
-		rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 0);
+		if (!rk817_keep_spk(rk817))
+			rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 0);
 		rk817_codec_ctl_gpio(rk817, CODEC_SET_HP, 0);
 	} else {
 		switch (rk817->playback_path) {
@@ -1271,6 +1316,32 @@ static struct snd_soc_dai_driver rk817_dai[] = {
 	},
 
 };
+
+/*
+ * The component callbacks below do not run on every board, so the kept
+ * amplifier is switched off for the sleep from here. The next stream powers
+ * the path up again.
+ */
+static int rk817_pm_notify(struct notifier_block *nb, unsigned long event,
+			   void *unused)
+{
+	struct rk817_codec_priv *rk817 =
+		container_of(nb, struct rk817_codec_priv, pm_nb);
+
+	if (event != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+
+	mutex_lock(&rk817->volume_lock);
+	if (rk817_keep_spk(rk817) && !rk817->playback_active) {
+		rk817->analog_live = false;
+		rk817_codec_ctl_gpio(rk817, CODEC_SET_SPK, 0);
+		__rk817_set_playback_path(rk817->component, OFF);
+	}
+	rk817->analog_live = false;
+	mutex_unlock(&rk817->volume_lock);
+
+	return NOTIFY_DONE;
+}
 
 static int rk817_suspend(struct snd_soc_component *component)
 {
@@ -1432,7 +1503,8 @@ static int rk817_probe(struct snd_soc_component *component)
 	rk817_reset(component);
 	snd_soc_add_component_controls(component, rk817_snd_path_controls,
 				       ARRAY_SIZE(rk817_snd_path_controls));
-	return 0;
+	rk817->pm_nb.notifier_call = rk817_pm_notify;
+	return register_pm_notifier(&rk817->pm_nb);
 }
 
 /* power down chip */
@@ -1447,6 +1519,7 @@ static void rk817_remove(struct snd_soc_component *component)
 		return;
 	}
 
+	unregister_pm_notifier(&rk817->pm_nb);
 	rk817_codec_power_down(component, RK817_CODEC_ALL);
 	snd_soc_component_exit_regmap(component);
 	mdelay(10);
