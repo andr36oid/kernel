@@ -251,11 +251,12 @@
 };
 
 /* Match the stock codec tuning for this board: louder speaker/headphone volume
- * and the amp mute delay stock uses, plus the force-speaker-path default. */
+ * and the force-speaker-path default. Stock waits 500 ms after the amp
+ * comes on; 40 ms is enough and keeps the first short sound audible. */
 &rk817_codec {
 	spk-volume = <0x0f>;
 	hp-volume = <0x0f>;
-	spk-mute-delay-ms = <500>;
+	spk-mute-delay-ms = <40>;
 	rockchip,force-spk-hp;
 };
 
