@@ -24,6 +24,7 @@
 #include <linux/suspend.h>
 #include <linux/notifier.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -145,6 +146,11 @@ struct rk817_codec_priv {
 	long int capture_path;
 	/* A playback stream is set up (hw_params to hw_free); volume_lock */
 	bool playback_active;
+	/* Between prepare and the end of the stream; volume_lock */
+	bool dac_wanted;
+	/* Samples and the I2S clock run; written by the trigger */
+	bool samples_run;
+	struct work_struct dac_work;
 	/* spk_keep_on: the analog stage was powered for a stream and still is */
 	bool analog_live;
 	unsigned int live_rate;
@@ -368,7 +374,8 @@ static struct rk817_reg_val_typ playback_power_up_list[] = {
 	{RK817_CODEC_DI2S_RXCR1, 0x00},
 	{RK817_CODEC_DI2S_RXCMD_TSD, 0x20},
 	{RK817_CODEC_DTOP_VUCTIME, 0xf4},
-	{RK817_CODEC_DDAC_MUTE_MIXCTL, 0x00},
+	/* Muted: rk817_dac_update() opens it */
+	{RK817_CODEC_DDAC_MUTE_MIXCTL, 0x01},
 
 	{RK817_CODEC_DDAC_VOLL, 0x0a},
 	{RK817_CODEC_DDAC_VOLR, 0x0a},
@@ -409,7 +416,6 @@ static struct rk817_reg_val_typ capture_power_up_list[] = {
 	{RK817_CODEC_DI2S_RXCMD_TSD, 0x20},
 	{RK817_CODEC_DTOP_VUCTIME, 0xf4},
 
-	{RK817_CODEC_DDAC_MUTE_MIXCTL, 0x00},
 	{RK817_CODEC_AADC_CFG0, 0x08},
 	{RK817_CODEC_AMIC_CFG0, 0x0f},
 	{RK817_CODEC_DI2S_TXCR3_TXCMD, 0x88},
@@ -703,6 +709,23 @@ static int rk817_playback_path_get(struct snd_kcontrol *kcontrol,
 }
 
 /*
+ * The DAC is open only while samples arrive. Without the I2S clock an open DAC
+ * gives noise, and that clock runs from the start of a stream to its stop, not
+ * from the setup to the end: a game system that started or ended was heard as
+ * 0.2 s of white noise. Called with volume_lock held.
+ */
+static void rk817_dac_update(struct snd_soc_component *component)
+{
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+	bool open = rk817->playback_path != OFF && rk817->dac_wanted &&
+		    READ_ONCE(rk817->samples_run);
+
+	snd_soc_component_update_bits(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
+				      DACMT_ENABLE,
+				      open ? DACMT_DISABLE : DACMT_ENABLE);
+}
+
+/*
  * The Class-D speaker amplifier runs only while a playback stream is set up:
  * with it on and no I2S clock the BatleXP G350 squeals.
  *
@@ -809,7 +832,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
-						0x18);
+						0x18 | DACMT_ENABLE);
 			rk817_classd_update(component);
 		} else if (!rk817_ext_amp(rk817)) {
 			/* power on dac ibias/l/r */
@@ -819,7 +842,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
-						CLASSD_MIXCTL);
+						CLASSD_MIXCTL | DACMT_ENABLE);
 			rk817_classd_update(component);
 		} else {
 			/* HP_CP_EN , CP 2.3V */
@@ -832,9 +855,6 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
 						PWD_DACBIAS_ON | PWD_DACD_DOWN |
 						PWD_DACL_ON | PWD_DACR_ON);
-			snd_soc_component_update_bits(component,
-						      RK817_CODEC_DDAC_MUTE_MIXCTL,
-						      DACMT_ENABLE, DACMT_DISABLE);
 		}
 		snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL,
 					rk817->hw_master_mode ?
@@ -865,9 +885,6 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 		snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
 					PWD_DACBIAS_ON | PWD_DACD_DOWN |
 					PWD_DACL_ON | PWD_DACR_ON);
-		snd_soc_component_update_bits(component,
-					      RK817_CODEC_DDAC_MUTE_MIXCTL,
-					      DACMT_ENABLE, DACMT_DISABLE);
 
 		snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL,
 					rk817->hw_master_mode ?
@@ -897,7 +914,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
-						CLASSD_MIXCTL);
+						CLASSD_MIXCTL | DACMT_ENABLE);
 			rk817_classd_update(component);
 		}
 
@@ -911,6 +928,9 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 	default:
 		return -EINVAL;
 	}
+
+	/* Last, with the chosen volume written: it may be in a running sound. */
+	rk817_dac_update(component);
 
 	return 0;
 }
@@ -1223,14 +1243,10 @@ static int rk817_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 	dev_info_ratelimited(component->dev, "mute=%d path=%ld\n",
 			     mute, rk817->playback_path);
 	DBG("%s %d\n", __func__, mute);
-	if (mute)
-		snd_soc_component_update_bits(component,
-					      RK817_CODEC_DDAC_MUTE_MIXCTL,
-					      DACMT_ENABLE, DACMT_ENABLE);
-	else
-		snd_soc_component_update_bits(component,
-					      RK817_CODEC_DDAC_MUTE_MIXCTL,
-					      DACMT_ENABLE, DACMT_DISABLE);
+	mutex_lock(&rk817->volume_lock);
+	rk817->dac_wanted = !mute;
+	rk817_dac_update(component);
+	mutex_unlock(&rk817->volume_lock);
 
 	if (mute) {
 		if (!rk817_keep_spk(rk817))
@@ -1263,6 +1279,45 @@ static int rk817_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 	return 0;
 }
 
+static void rk817_dac_work(struct work_struct *work)
+{
+	struct rk817_codec_priv *rk817 =
+		container_of(work, struct rk817_codec_priv, dac_work);
+
+	mutex_lock(&rk817->volume_lock);
+	rk817_dac_update(rk817->component);
+	mutex_unlock(&rk817->volume_lock);
+}
+
+/* May not sleep, and the registers are behind I2C: a work item does it. */
+static int rk817_trigger(struct snd_pcm_substream *substream, int cmd,
+			 struct snd_soc_dai *dai)
+{
+	struct rk817_codec_priv *rk817 =
+		snd_soc_component_get_drvdata(dai->component);
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		WRITE_ONCE(rk817->samples_run, true);
+		break;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		WRITE_ONCE(rk817->samples_run, false);
+		break;
+	default:
+		return 0;
+	}
+	queue_work(system_highpri_wq, &rk817->dac_work);
+
+	return 0;
+}
+
 #define RK817_PLAYBACK_RATES (SNDRV_PCM_RATE_8000 |\
 			      SNDRV_PCM_RATE_16000 |	\
 			      SNDRV_PCM_RATE_32000 |	\
@@ -1288,6 +1343,7 @@ static struct snd_soc_dai_ops rk817_dai_ops = {
 	.set_fmt	= rk817_set_dai_fmt,
 	.set_sysclk	= rk817_set_dai_sysclk,
 	.mute_stream	= rk817_digital_mute,
+	.trigger	= rk817_trigger,
 };
 
 static struct snd_soc_dai_driver rk817_dai[] = {
@@ -1407,7 +1463,8 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 				      PWD_DACBIAS_ON | PWD_DACD_ON |
 				      PWD_DACL_ON | PWD_DACR_ON);
 			/* CLASS D mode */
-			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
+			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
+						CLASSD_MIXCTL | DACMT_ENABLE);
 			rk817_classd_update(component);
 		} else {
 			/* HP_CP_EN , CP 2.3V */
@@ -1418,8 +1475,6 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 			snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
 					  PWD_DACBIAS_ON | PWD_DACD_DOWN |
 					  PWD_DACL_ON | PWD_DACR_ON);
-			snd_soc_component_update_bits(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
-						DACMT_ENABLE, DACMT_DISABLE);
 		}
 		break;
 	case HP_PATH:
@@ -1434,8 +1489,6 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 		snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
 			      PWD_DACBIAS_ON | PWD_DACD_DOWN |
 			      PWD_DACL_ON | PWD_DACR_ON);
-		snd_soc_component_update_bits(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
-				    DACMT_ENABLE, DACMT_DISABLE);
 		break;
 	case SPK_HP:
 	case RING_SPK_HP:
@@ -1451,7 +1504,8 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 
 		if (!rk817_ext_amp(rk817)) {
 			/* CLASS D mode */
-			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
+			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL,
+						CLASSD_MIXCTL | DACMT_ENABLE);
 			rk817_classd_update(component);
 		}
 		break;
@@ -1491,6 +1545,8 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 	default:
 		break;
 	}
+
+	rk817_dac_update(component);
 
 	return 0;
 }
@@ -1545,6 +1601,7 @@ static void rk817_remove(struct snd_soc_component *component)
 	}
 
 	unregister_pm_notifier(&rk817->pm_nb);
+	cancel_work_sync(&rk817->dac_work);
 	rk817_codec_power_down(component, RK817_CODEC_ALL);
 	snd_soc_component_exit_regmap(component);
 	mdelay(10);
@@ -1712,6 +1769,7 @@ static int rk817_platform_probe(struct platform_device *pdev)
 	if (!rk817_codec_data)
 		return -ENOMEM;
 	mutex_init(&rk817_codec_data->volume_lock);
+	INIT_WORK(&rk817_codec_data->dac_work, rk817_dac_work);
 
 	platform_set_drvdata(pdev, rk817_codec_data);
 
