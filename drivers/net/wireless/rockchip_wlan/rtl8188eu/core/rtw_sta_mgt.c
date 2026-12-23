@@ -465,6 +465,24 @@ u32	_rtw_free_sta_priv(struct	sta_priv *pstapriv)
 		_exit_critical_bh(&pstapriv->sta_hash_lock, &irqL);
 		/*===============================*/
 
+		/*
+		 * A station that is still allocated here was never given to
+		 * rtw_free_stainfo(): once the device is gone the cmd thread drops
+		 * every command, so also the one that frees the station of the AP.
+		 * Its ADDBA (2 s) and SA query (1 s) timers can still be pending.
+		 * Not under sta_hash_lock, the SA query handler takes it too.
+		 */
+		for (index = 0; index < NUM_STA; index++) {
+			psta = rtw_get_stainfo_by_offset(pstapriv, index);
+			if (!psta->padapter) /* never used, timers not set up */
+				continue;
+
+			_cancel_timer_ex(&psta->addba_retry_timer);
+#ifdef CONFIG_IEEE80211W
+			_cancel_timer_ex(&psta->dot11w_expire_timer);
+#endif
+		}
+
 		rtw_mfree_sta_priv_lock(pstapriv);
 
 #if CONFIG_RTW_MACADDR_ACL
