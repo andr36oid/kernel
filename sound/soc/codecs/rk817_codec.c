@@ -703,10 +703,8 @@ static int rk817_playback_path_get(struct snd_kcontrol *kcontrol,
 }
 
 /*
- * The Class-D speaker amplifier runs only while a playback stream is set up.
- * Android selects the speaker path when it opens the output during start-up,
- * long before any sound: with the amplifier on and no I2S clock the BatleXP
- * G350 squeals until the first playback.
+ * The Class-D speaker amplifier runs only while a playback stream is set up:
+ * with it on and no I2S clock the BatleXP G350 squeals.
  *
  * This follows the stream, not digital_mute(): the audio HAL also changes the
  * path in the middle of a stream (headphones in or out), and no unmute follows
@@ -765,6 +763,21 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 		clk_prepare_enable(rk817->mclk);
 	else
 		clk_disable_unprepare(rk817->mclk);
+
+	/*
+	 * Nothing plays: only remember the path, the next hw_params powers it
+	 * up from OFF. Android selects its output during start-up, long before
+	 * any sound. Powering the DAC and its output then, unmuted and without
+	 * an I2S clock, made the R36S Plus and the BatleXP G350 squeal until
+	 * the first sound (which ends muted).
+	 */
+	if (rk817->playback_path != OFF && !rk817->playback_active) {
+		snd_soc_component_update_bits(component,
+					      RK817_CODEC_DDAC_MUTE_MIXCTL,
+					      DACMT_ENABLE, DACMT_ENABLE);
+		rk817_classd_update(component);
+		return 0;
+	}
 
 	switch (rk817->playback_path) {
 	case OFF:
@@ -1367,8 +1380,9 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 	 * written again, so nothing switched them off), and powered the DAC
 	 * with the playback path off. That drew current until the next
 	 * suspend.
+	 * Playback stays off without a stream, see __rk817_set_playback_path().
 	 */
-	if (rk817->playback_path != OFF)
+	if (rk817->playback_path != OFF && rk817->playback_active)
 		type |= RK817_CODEC_PLAYBACK;
 	if (rk817->capture_path != MIC_OFF)
 		type |= RK817_CODEC_CAPTURE;
@@ -1378,6 +1392,9 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 	DBG("[%s] playback path %ld, spk %d, hp %d\n", __func__,
 		rk817->playback_path,
 		rk817->spk_volume, rk817->hp_volume);
+
+	if (!rk817->playback_active)
+		return 0;
 
 	switch (rk817->playback_path) {
 	case OFF:
@@ -1507,6 +1524,8 @@ static int rk817_probe(struct snd_soc_component *component)
 
 	dev_info(component->dev, "using the legacy codec power sequence\n");
 	rk817_reset(component);
+	/* Muted and off until the first sound, whatever ran before the kernel. */
+	rk817_codec_power_down(component, RK817_CODEC_PLAYBACK);
 	snd_soc_add_component_controls(component, rk817_snd_path_controls,
 				       ARRAY_SIZE(rk817_snd_path_controls));
 	rk817->pm_nb.notifier_call = rk817_pm_notify;
