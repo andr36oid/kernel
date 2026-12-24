@@ -26,7 +26,11 @@
 };
 
 &joypad {
-	/* the right stick's X axis runs the other way */
+	/*
+	 * The right stick is mounted turned by 90 degrees (turn-absr in the G350
+	 * ArkOS DTB): its two ADC channels swap places, and X runs the other way.
+	 */
+	amux-channel-mapping = <1 0 2 3>;
 	invert-absrx;
 	abs_x-p-tuning = <150>;
 	abs_x-n-tuning = <150>;
