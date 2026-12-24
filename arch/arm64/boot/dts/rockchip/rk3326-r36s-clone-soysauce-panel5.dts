@@ -14,10 +14,3 @@
 / {
 	model = "R36S clone Soy Sauce V05, Panel 5 (experimental)";
 };
-
-/* no speaker switch in the V05 port */
-&rk817 {
-	codec {
-		/delete-property/ spk-ctl-gpios;
-	};
-};
